@@ -13,8 +13,14 @@ flask>=2.0.0
 flask-socketio>=5.0.0
 python-socketio>=5.0.0
 # Optional dependencies when CUDA is available
---extra-index-url https://download.pytorch.org/whl/cu124
+--extra-index-url https://download.pytorch.org/whl/cu128
 torch==2.7.0+cu128
 torchvision==0.22.0+cu128
-# 如果有其他依赖，请在此处添加
+# yolo
 ultralytics>=8.0.0
+PyYAML>=5.3.1
+pandas>=1.1.4
+scipy>=1.4.1
+matplotlib>=3.3.0
+seaborn>=0.13.0
+ipython>=8.0.0

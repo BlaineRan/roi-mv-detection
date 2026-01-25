@@ -1,12 +1,22 @@
-import time
-import math
+﻿import time
+import sys
+import warnings
 import numpy as np
-import torch, cv2
+import torch
+import cv2
 from torchvision.models.detection import fasterrcnn_resnet50_fpn
 from torchvision.transforms.functional import to_tensor
+from python.utils import (
+    jpeg_encoded_size,
+    fill_mask_from_boxes,
+    get_motion_vector,
+    get_mask_from_motion,
+    simulate_encoding,
+)
+
 
 class Roi:
-    def __init__(self,x1,y1,x2,y2,lable,score):
+    def __init__(self, x1, y1, x2, y2, lable, score):
         self.x1 = x1
         self.y1 = y1
         self.x2 = x2
@@ -14,337 +24,326 @@ class Roi:
         self.lable = lable
         self.score = score
 
+
 class Processor:
     def __init__(self):
-        # 加载COCO预训练模型
-        # 设置device
+        # 选择设备
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
-        self.model = fasterrcnn_resnet50_fpn(weights="DEFAULT").to(self.device).eval()
-        
+        # 推理模型类型，可选："fasterrcnn" / "yolov5"
+        # 修改该变量即可切换模型
+        self.model_type = "yolov5"
+
+        # 加载模型
+        self.model = self._load_model().to(self.device).eval()
+
+        # ROI 相关缓存
         self.last_mask = None
         self.last_rois = []
-        # self._invalidate_mask_cache()
 
+        # 压缩策略，可选："jpeg" / "resize"
+        self.compress_method = "resize"
+        # 线性压缩强度（仅 resize 生效，0-1）
+        self.roi_scale = 1.0
+        self.non_roi_scale = 0.2
+        # QP 设置（仅 jpeg 生效）
+        self.roi_qp = 25
+        self.non_roi_qp = 45
+        # 日志统计用 JPEG 质量
+        self.log_jpeg_quality = 85
+
+        # 首帧标记
         self.is_first = True
 
+        # 当前帧尺寸
         self.height = 1080
         self.width = 1920
 
-    def process_frame_cv(self,frame,roi_qp,non_roi_qp):
-        # 获取图像尺寸
-        height, width, _ = frame.shape
-        self.height = height
-        self.width = width  
+    # ------------------------- 公共工具方法 -------------------------
+    # 根据 model_type 加载模型
+    def _load_model(self):
+        if self.model_type == "yolov5":
+            try:
+                repo = "ultralytics/yolov5:v7.0"
+                # 屏蔽 YOLOv5 内部 AMP 的弃用警告（不影响功能）
+                warnings.filterwarnings(
+                    "ignore",
+                    category=FutureWarning,
+                    message=r".*torch\.cuda\.amp\.autocast.*deprecated.*",
+                )
+                # 是否允许 torch.load 使用 weights_only=False（信任权重时可开启）
+                allow_unsafe_load = True
+                # 先确保仓库存在，并把模型类加入安全白名单，适配 PyTorch 2.6 的 weights_only 默认值变化
+                YoloV5Model = None
+                allow = []
+                try:
+                    repo_dir = torch.hub._get_cache_or_reload(repo, force_reload=False, trust_repo=True)
+                    if repo_dir not in sys.path:
+                        sys.path.append(repo_dir)
+                    from models.yolo import Model as YoloV5Model
+                    try:
+                        from models.yolo import Detect as YoloV5Detect
+                        allow.append(YoloV5Detect)
+                    except Exception:
+                        pass
+                    try:
+                        from models.common import AutoShape as YoloV5AutoShape
+                        allow.append(YoloV5AutoShape)
+                    except Exception:
+                        pass
+                    allow.append(YoloV5Model)
+                    if hasattr(torch, "serialization") and hasattr(torch.serialization, "add_safe_globals"):
+                        torch.serialization.add_safe_globals(allow)
+                except Exception:
+                    # 兜底：即使白名单失败，也继续尝试加载，方便拿到真实报错
+                    pass
 
-        cur_mask = np.zeros((self.height, self.width), dtype=np.uint8)
-        infer_frame = frame.copy()
-        high_frame = frame
-        # 第一次，不压缩
-        if self.is_first:
-            self.is_first = False
-        # 不是第一次，则进行压缩
-        else:
-            # 压缩
-            # 初始化掩码图像，用于标记ROI区域
-            infer_frame = self.simulate_encoding(frame.copy(),self.last_mask,roi_qp,non_roi_qp)
+                def _load_with_optional_weights_only_override():
+                    if not allow_unsafe_load:
+                        return torch.hub.load(repo, "yolov5n", pretrained=True, trust_repo=True, force_reload=True)
+                    # 仅在本地信任权重时使用该路径
+                    orig_load = torch.load
 
-        # 转换为rgb
-        frame_rgb = cv2.cvtColor(infer_frame, cv2.COLOR_BGR2RGB)
-        high_frame_rgb = cv2.cvtColor(high_frame, cv2.COLOR_BGR2RGB)
+                    def _patched_load(*args, **kwargs):
+                        kwargs.setdefault("weights_only", False)
+                        return orig_load(*args, **kwargs)
 
+                    torch.load = _patched_load
+                    try:
+                        return torch.hub.load(repo, "yolov5n", pretrained=True, trust_repo=True, force_reload=True)
+                    finally:
+                        torch.load = orig_load
+
+                if hasattr(torch, "serialization") and hasattr(torch.serialization, "safe_globals") and YoloV5Model is not None:
+                    with torch.serialization.safe_globals([YoloV5Model]):
+                        return _load_with_optional_weights_only_override()
+
+                return _load_with_optional_weights_only_override()
+            except Exception as exc:
+                raise RuntimeError(f"加载 YOLOv5 失败，请确认已安装依赖并可访问模型资源。原始错误: {exc}") from exc
+        return fasterrcnn_resnet50_fpn(weights="DEFAULT")
+
+    # 对 BGR 图像进行一次目标检测推理，返回 boxes/labels/scores 的 numpy 结果
+    def _infer(self, frame_bgr):
+        if self.model_type == "yolov5":
+            with torch.no_grad():
+                results = self.model(frame_bgr)
+            pred = results.xyxy[0]
+            if pred is None or pred.shape[0] == 0:
+                return np.zeros((0, 4)), np.zeros((0,)), np.zeros((0,))
+            boxes = pred[:, :4].cpu().numpy()
+            scores = pred[:, 4].cpu().numpy()
+            labels = pred[:, 5].cpu().numpy().astype(int)
+            return boxes, labels, scores
+
+        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         tensor = to_tensor(frame_rgb).to(self.device)
-        tensor_high = to_tensor(high_frame_rgb).to(self.device)
-        # 前向推理
         with torch.no_grad():
-            result = self.model([tensor])[0]   # dict: boxes[N,4], labels[N], scores[N]
-            result_high = self.model([tensor_high])[0]
-        
-        score_thr = 0.5
+            result = self.model([tensor])[0]
+
         boxes = result["boxes"].cpu().numpy()
         labels = result["labels"].cpu().numpy()
         scores = result["scores"].cpu().numpy()
+        return boxes, labels, scores
+
+    # 在图像上绘制检测框，返回绘制的目标数量
+    def _draw_boxes(self, frame, boxes, scores, labels=None, score_thr=0.5, draw_label=False):
         count = 0
-
-        for (x1, y1, x2, y2), lab, sc in zip(boxes, labels, scores):
-            # 超过阈值就跳过
-            if sc < score_thr: 
+        for i, (x1, y1, x2, y2) in enumerate(boxes):
+            sc = scores[i]
+            if sc < score_thr:
                 continue
-            
-            # 画检测框
-            p1, p2 = (int(x1), int(y1)), (int(x2), int(y2))
-            cv2.rectangle(infer_frame, p1, p2, (0, 255, 0), 2)
-            cv2.putText(infer_frame, f"id:{lab} {sc:.2f}", (p1[0], max(p1[1]-5, 0)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-            
-            # 更新mask信息
-            cv2.rectangle(cur_mask, p1, p2, 255, -1)  # 填充ROI区域
-            count = count + 1
 
-        # 记录当前mask，为下一帧roi区域压缩做准备
+            p1, p2 = (int(x1), int(y1)), (int(x2), int(y2))
+            cv2.rectangle(frame, p1, p2, (0, 255, 0), 2)
+
+            if draw_label and labels is not None:
+                lab = labels[i]
+                cv2.putText(
+                    frame,
+                    f"id:{lab} {sc:.2f}",
+                    (p1[0], max(p1[1] - 5, 0)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 0),
+                    2,
+                )
+            count += 1
+        return count
+
+    # ------------------------- CV 流程 -------------------------
+    # OpenCV 读帧场景：frame 为 numpy.ndarray(BGR)，返回 processed_frame, origin_frame, accuracy
+    def process_frame_cv(self, frame):
+        t0 = time.perf_counter()
+        # 获取图像尺寸
+        height, width, _ = frame.shape
+        self.height = height
+        self.width = width
+
+        # 当前帧的 ROI mask
+        cur_mask = np.zeros((self.height, self.width), dtype=np.uint8)
+
+        # 推理输入帧（可能经过模拟编码）
+        infer_frame = frame.copy()
+        origin_frame = frame.copy()
+        t_prep = time.perf_counter()
+
+        # 首帧不做压缩
+        if self.is_first:
+            self.is_first = False
+        else:
+            # 使用上一帧的 mask 对非 ROI 区域做更高压缩
+            infer_frame = simulate_encoding(
+                frame.copy(),
+                self.last_mask,
+                self.roi_qp,
+                self.non_roi_qp,
+                method=self.compress_method,
+                roi_scale=self.roi_scale,
+                non_roi_scale=self.non_roi_scale,
+            )
+        t_compress = time.perf_counter()
+
+        # 推理（压缩帧）
+        boxes, labels, scores = self._infer(infer_frame)
+        t_infer_low = time.perf_counter()
+
+        # 推理（原始帧，用于精度对比）
+        origin_boxes, origin_labels, origin_scores = self._infer(origin_frame)
+        t_infer_high = time.perf_counter()
+
+        # 在 origin_frame 上绘制“高质量”检测框
+        self._draw_boxes(origin_frame, origin_boxes, origin_scores, origin_labels, draw_label=False)
+
+        # 在 infer_frame 上绘制检测框 + 更新 mask
+        count = self._draw_boxes(infer_frame, boxes, scores, labels, draw_label=True)
+        fill_mask_from_boxes(cur_mask, boxes, scores)
+        t_draw = time.perf_counter()
+
+        # 记录当前 mask，供下一帧使用
         self.last_mask = cur_mask
 
-        # 统计high的结果
-        scores_high = result_high["scores"].cpu()
-        keep = (scores_high > score_thr).sum().item()
-        accuracy = count/keep
-        print(f"识别到了{count}个结果,精度为{accuracy}")
-        return infer_frame,accuracy
+        # 计算精度：低质检测结果 / 高质检测结果
+        keep = (origin_scores > 0.5).sum().item() if hasattr(origin_scores, "sum") else int((origin_scores > 0.5).sum())
+        accuracy = 1.0
+        if keep != 0:
+            accuracy = count / keep
 
-                
-    def process_frame_av(self,frame,roi_qp,non_roi_qp):
-        start_time = time.time()
-        
+        raw_kb = origin_frame.nbytes / 1024.0
+        comp_kb = jpeg_encoded_size(infer_frame, self.log_jpeg_quality) / 1024.0
+        print(f"识别到了{count}个结果，精度为: {accuracy} | 原始: {raw_kb:.1f}KB, 压缩: {comp_kb:.1f}KB")
+        t_end = time.perf_counter()
+        print(
+            "时间统计(ms): "
+            f"prep={(t_prep - t0) * 1000:.2f}, "
+            f"compress={(t_compress - t_prep) * 1000:.2f}, "
+            f"infer_low={(t_infer_low - t_compress) * 1000:.2f}, "
+            f"infer_high={(t_infer_high - t_infer_low) * 1000:.2f}, "
+            f"draw={(t_draw - t_infer_high) * 1000:.2f}, "
+            f"post={(t_end - t_draw) * 1000:.2f}"
+        )
+        return infer_frame, origin_frame, accuracy
+
+    # ------------------------- `AV` 流程 -------------------------
+    # PyAV 读帧场景：frame 为 av.VideoFrame，返回 processed_frame, origin_frame, accuracy
+    def process_frame_av(self, frame):
+        t0 = time.perf_counter()
+        was_first = self.is_first
+
         # 获取图像尺寸
         height = frame.height
         width = frame.width
         self.height = height
-        self.width = width  
+        self.width = width
 
+        # 当前帧的 ROI mask
         cur_mask = np.zeros((self.height, self.width), dtype=np.uint8)
-        
-        # 获取mv_data
-        mv_data = self.get_motion_vector(frame)
 
-        infer_frame = frame.to_ndarray(format='bgr24')
-        high_frame = infer_frame.copy()
+        # 获取 MV 数据
+        mv_data = get_motion_vector(frame)
+        t_mv = time.perf_counter()
 
-        pre_time = time.time() - start_time
-        mask_time = pre_time
-        infer_time = mask_time
-        # 第一次，不压缩
+        # 转成 BGR ndarray
+        infer_frame = frame.to_ndarray(format="bgr24")
+        origin_frame = infer_frame.copy()
+        t_decode = time.perf_counter()
+
+        # 首帧不做压缩
+        t_mask = t_decode
+        new_mask = None
         if self.is_first:
             self.is_first = False
-        # 不是第一次，则进行压缩
-        else: 
-            # 根据mv计算新掩码
-            new_mask = self.get_mask_from_motion(mv_data=mv_data,
-                                                min_overlap_ratio=0.3)  
-            mask_time = time.time() - pre_time - start_time
-                 
-            # 压缩
-            infer_frame = self.simulate_encoding(infer_frame.copy(),new_mask,roi_qp,non_roi_qp)
-            
-        
-        # 清空last_rois
+        else:
+            # 根据 MV 估算 ROI
+            new_mask = get_mask_from_motion(
+                self.last_mask,
+                self.last_rois,
+                mv_data,
+                min_overlap_ratio=0.3,
+            )
+            t_mask = time.perf_counter()
+
+            # 模拟编码（ROI 高质量，非 ROI 低质量）
+            infer_frame = simulate_encoding(
+                infer_frame,
+                new_mask,
+                self.roi_qp,
+                self.non_roi_qp,
+                method=self.compress_method,
+                roi_scale=self.roi_scale,
+                non_roi_scale=self.non_roi_scale,
+            )
+        t_compress = time.perf_counter()
+
+        # 清空上一帧 ROI 列表
         self.last_rois = []
 
-        # 转换为rgb
-        frame_rgb = cv2.cvtColor(infer_frame, cv2.COLOR_BGR2RGB)
-        high_frame_rgb = cv2.cvtColor(high_frame, cv2.COLOR_BGR2RGB)
+        # 推理（压缩帧）
+        boxes, labels, scores = self._infer(infer_frame)
+        t_infer_low = time.perf_counter()
 
+        # 推理（原始帧，用于精度对比）
+        origin_boxes, origin_labels, origin_scores = self._infer(origin_frame)
+        t_infer_high = time.perf_counter()
 
-        tensor = to_tensor(frame_rgb).to(self.device)
-        tensor_high = to_tensor(high_frame_rgb).to(self.device)
-        
-        # 前向推理
-        with torch.no_grad():
-            result = self.model([tensor])[0]   # dict: boxes[N,4], labels[N], scores[N]
-            result_high = self.model([tensor_high])[0]
-            # result_high = result
-        infer_time = time.time() - mask_time - pre_time - start_time        
-        # print(f"推理耗时: {end - start:.4f} 秒")
+        # 绘制原始帧检测框
+        self._draw_boxes(origin_frame, origin_boxes, origin_scores, origin_labels, draw_label=False)
 
-        score_thr = 0.5
-        boxes = result["boxes"].cpu().numpy()
-        labels = result["labels"].cpu().numpy()
-        scores = result["scores"].cpu().numpy()
-        count = 0
+        # 绘制压缩帧检测框 + 更新 mask
+        count = self._draw_boxes(infer_frame, boxes, scores, labels, draw_label=False)
+        fill_mask_from_boxes(cur_mask, boxes, scores)
+        t_draw = time.perf_counter()
 
+        # 记录 ROI 列表
         for (x1, y1, x2, y2), lab, sc in zip(boxes, labels, scores):
-            # 超过阈值就跳过
-            if sc < score_thr: 
+            if sc < 0.5:
                 continue
-            
-            # 画检测框
-            p1, p2 = (int(x1), int(y1)), (int(x2), int(y2))
-            cv2.rectangle(infer_frame, p1, p2, (0, 255, 0), 2)
-            cv2.putText(infer_frame, f"id:{lab} {sc:.2f}", (p1[0], max(p1[1]-5, 0)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-            
-            # 更新mask信息
-            cv2.rectangle(cur_mask, p1, p2, 255, -1)  # 填充ROI区域
-            
-            # 更新last_rois
-            self.last_rois.append(Roi(x1,y1,x2,y2,lab,sc))
+            self.last_rois.append(Roi(x1, y1, x2, y2, lab, sc))
 
-
-            count = count + 1
-
-        # 记录当前mask，为下一帧roi区域压缩做准备
-        # self._set_last_mask(cur_mask)
+        # 记录当前 mask
         self.last_mask = cur_mask
-        # 统计high的结果
-        scores_high = result_high["scores"].cpu()
-        keep = (scores_high > score_thr).sum().item()
-        accuracy = count/keep
-        print(f"识别到了{count}个结果,精度为{accuracy:.4f}")
-        roi_handle_time = time.time() - infer_time - mask_time - pre_time - start_time
 
+        # 计算精度
+        keep = (origin_scores > 0.5).sum().item() if hasattr(origin_scores, "sum") else int((origin_scores > 0.5).sum())
+        accuracy = 1.0
+        if keep != 0:
+            accuracy = count / keep
 
-        print(f"pre: {pre_time:.4f}; mask: {mask_time:.4f}; infer: {infer_time:.4f}; handle: {roi_handle_time:.4f}")
-        return infer_frame,accuracy
-
-
-    def get_motion_vector(self,frame):
-        mv_data = frame.side_data.get('MOTION_VECTORS')
-        return mv_data
-
-    def get_mask_from_motion(self,mv_data,min_overlap_ratio = 0.3):
-
-        if self.last_mask is None or mv_data is None:
-            return self.last_mask
-        
-        height, width = self.last_mask.shape
-                
-        # connectivity=4表示认为四个方向为相邻(即不包含对角)
-        # labels就是将mask中的255转换为编号的结果，0是背景
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
-            (self.last_mask > 0).astype(np.uint8), connectivity=4
+        raw_kb = origin_frame.nbytes / 1024.0
+        comp_kb = jpeg_encoded_size(infer_frame, self.log_jpeg_quality) / 1024.0
+        print(f"识别到了{count}个结果，精度为: {accuracy:.4f} | 原始: {raw_kb:.1f}KB, 压缩: {comp_kb:.1f}KB")
+        t_end = time.perf_counter()
+        print(
+            "时间统计(ms): "
+            f"mv={(t_mv - t0) * 1000:.2f}, "
+            f"decode={(t_decode - t_mv) * 1000:.2f}, "
+            f"mask={(t_mask - t_decode) * 1000:.2f}, "
+            f"compress={(t_compress - t_mask) * 1000:.2f}, "
+            f"infer_low={(t_infer_low - t_compress) * 1000:.2f}, "
+            f"infer_high={(t_infer_high - t_infer_low) * 1000:.2f}, "
+            f"draw={(t_draw - t_infer_high) * 1000:.2f}, "
+            f"post={(t_end - t_draw) * 1000:.2f}"
         )
-        
-        # 因为背景也算一个类别，所以小于等于1就是没有roi了
-        if num_labels <= 1:
-            return np.zeros_like(self.last_mask)
-        
-        # 预分桶，记录每个roi的mv
-        # 0是背景，所以要+1
-        bucket_len = max(len(self.last_rois) + 1, num_labels)
-        x_diffs = [[] for _ in range(bucket_len)]
-        y_diffs = [[] for _ in range(bucket_len)]
-        mv_counts = [0 for _ in range(bucket_len)]
-        
-        mv_count = 0
-        
-        for mv in mv_data:
-            # 跳过没有mv或后向的mv
-            if mv == None or mv.source != 1:
-                continue
-            
-            # 取宏块的左上角和右下角
-            # 由于宏块大小固定，防止边缘越界
-            sx1 = max(0, mv.src_x)
-            sy1 = max(0, mv.src_y)
-            sx2 = min(width, mv.src_x + mv.w)
-            sy2 = min(height, mv.src_y + mv.h)
+        return infer_frame, origin_frame, accuracy
 
-            # 取当前mv的宏块区域
-            patch = labels[sy1:sy2, sx1:sx2]
-            if patch.size == 0:
-                continue
-            if patch.max() != 0 and mv_counts[patch.max()] >= 128:
-                continue
-            # 找到与哪个 ROI 重叠最多
-            # 得到的counts中，键是编号，值是像素数量
-            counts = np.bincount(patch.ravel(), minlength=num_labels)
-            # 忽略背景
-            counts[0] = 0  
-            # 取像素最多的编号
-            rid = int(counts.argmax())
-            # if mv_counts[rid] >= 128:
-            #     continue
-            # 取这个最多的区域下有多少像素
-            pix_in_roi = counts[rid]
 
-            # 由于已经将counts[0]设为0，rid == 0唯一的情况就是全是背景
-            if rid == 0 or pix_in_roi == 0:
-                continue
-            
-            # 宏块与roi重叠百分比超过阈值就认为这个mv属于该roi
-            overlap = pix_in_roi / float(patch.size)
-            if overlap < min_overlap_ratio:
-                continue
-
-            # 记录该 ROI 的位移（像素）
-            # 除8是因为mv.motion以1/8像素为单位
-            # print(f"num_labels: {num_labels}, rid: {rid}")
-            x_diffs[rid].append(mv.motion_x / 8.0)
-            y_diffs[rid].append(mv.motion_y / 8.0)
-            mv_counts[rid] = mv_counts[rid] + 1
-            mv_count = mv_count + 1
-        # print(f"mv_count: {mv_count}")
-        # 按ROI平移
-        new_mask_bool = np.zeros_like(self.last_mask, dtype=bool)
-
-        for rid in range(1, num_labels):
-            x, y, w, h, _ = stats[rid]
-            if w == 0 or h == 0:
-                continue
-            
-            # 取出当前的roi区域
-            roi_patch = (labels[y:y + h, x:x + w] == rid)
-            if not roi_patch.any():
-                continue
-            
-            # 以中位数计算位移
-            if len(x_diffs[rid]) > 0:
-                tx = int(np.median(x_diffs[rid]))
-                ty = int(np.median(y_diffs[rid]))
-            else:
-                tx = ty = 0
-
-            # 计算目标区域对角点
-            dst_x1 = max(0, x + tx)
-            dst_y1 = max(0, y + ty)
-            dst_x2 = min(width, x + tx + w)
-            dst_y2 = min(height, y + ty + h)
-
-            if dst_x1 >= dst_x2 or dst_y1 >= dst_y2:
-                continue
-            
-            # 反推起始区域对角点
-            src_x1 = dst_x1 - (x + tx)
-            src_y1 = dst_y1 - (y + ty)
-            src_x2 = src_x1 + (dst_x2 - dst_x1)
-            src_y2 = src_y1 + (dst_y2 - dst_y1)
-
-            # 计算
-            roi_slice = roi_patch[src_y1:src_y2, src_x1:src_x2]
-            if roi_slice.size == 0:
-                continue
-
-            new_mask_bool[dst_y1:dst_y2, dst_x1:dst_x2] |= roi_slice
-                            
-        return np.where(new_mask_bool, 255, 0).astype(self.last_mask.dtype)
-   
-    def simulate_encoding(self, original_frame, mask, roi_qp, non_roi_qp):
-        """
-        模拟不同区域使用不同QP值编码的效果
-        
-        Args:
-            original_frame: 原始视频帧
-            mask: ROI区域掩码
-            roi_qp: ROI区域的QP值（低值=高质量）
-            non_roi_qp: 非ROI区域的QP值（高值=低质量）
-            
-        Returns:
-            差异化编码后的帧
-        """
-        # 转换QP值到JPEG质量参数（0-100，与QP值相反，值越大质量越高）
-        roi_quality = max(5, min(100, int(100 - (roi_qp * 2.5))))
-        non_roi_quality = max(5, min(100, int(100 - (non_roi_qp * 2.5))))
-        
-        # 处理ROI区域（高质量）
-        roi_frame = original_frame.copy()
-        # 编码ROI区域（使用高质量）
-        _, roi_encoded = cv2.imencode('.jpg', roi_frame, [cv2.IMWRITE_JPEG_QUALITY, roi_quality])
-        roi_decoded = cv2.imdecode(roi_encoded, cv2.IMREAD_COLOR)
-        
-        # 处理非ROI区域（低质量）
-        non_roi_frame = original_frame.copy()
-        # 编码非ROI区域（使用低质量）
-        _, non_roi_encoded = cv2.imencode('.jpg', non_roi_frame, [cv2.IMWRITE_JPEG_QUALITY, non_roi_quality])
-        non_roi_decoded = cv2.imdecode(non_roi_encoded, cv2.IMREAD_COLOR)
-        
-        # 合并两个区域
-        # 将mask转换为适合合并的形式
-        mask_3ch = cv2.merge([mask, mask, mask])
-        
-        # 使用mask合并两个不同质量的帧
-        result = np.where(mask_3ch > 0, roi_decoded, non_roi_decoded)
-        
-        # 添加文本说明
-        cv2.putText(result, f"ROI QP: {roi_qp}", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
-        cv2.putText(result, f"非ROI QP: {non_roi_qp}", (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
-        
-        return result.astype(np.uint8)
